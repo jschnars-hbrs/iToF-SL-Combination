@@ -30,10 +30,7 @@ EPS_THRESHOLD = 0.1             # [1/m] consistency-error gate |1/Z_ToF − 1/Z_
 
 
 PEAK_MIN_DISTANCE = 3           # samples between AB peaks along a trail - scipy.signal.find_peaks distance parameter
-AB_SMOOTH_SIGMA = 2.0           # samples, speckle smoothing before peak finding - not used rn
-AB_BG_WIN = 21                  # samples, local baseline window
-AB_MIN_CONTRAST = 0.1          # min peak prominence relative to the local baseline - for scipy.signal.find_peaks
-AB_NOISE_K = 3.0                # min peak prominence in σ of the smoothed noise - not used rn
+AB_MIN_CONTRAST = 0.1           # min peak prominence relative to the trail's minimum brightness (scipy.signal.find_peaks)
 AB_CROSS_HALF = 0.5               # ±px perpendicular averaging of brightness along the trail
 
 # Peak selection (Approaches 2/3): per trail the AB peak whose residual r = 1/z_ToF − 1/z_SL is closest to
@@ -329,13 +326,6 @@ def scan_trail(trail, tof_sampler):
     return Z_tof, eps
 
 
-def local_baseline(sig, win=None):
-    """Running background of a trail signal: windowed minimum, then box mean."""
-    win = AB_BG_WIN if win is None else win
-    return scipy.ndimage.uniform_filter1d(scipy.ndimage.minimum_filter1d(sig, win, mode="nearest"),
-                                          win, mode="nearest")
-
-
 def plateau_bounds(sig, k0, rel_level=0.5, baseline=None):
     """(lo, hi) of the region around k0 above rel_level of the local amplitude."""
     n = len(sig)
@@ -473,49 +463,23 @@ def sample_trail_brightness(sl_gray, trail, cross_half=AB_CROSS_HALF):
 
 
 def trail_peaks(sig):
-    """(smoothed signal, local baseline, peak indices) of one trail brightness vector."""
-    sig_s = scipy.ndimage.gaussian_filter1d(sig, AB_SMOOTH_SIGMA)
-    base = local_baseline(sig_s)
-    resid = sig - sig_s
-    noise = (1.4826 * float(np.median(np.abs(resid - np.median(resid))))
-             / np.sqrt(2.0 * np.sqrt(np.pi) * AB_SMOOTH_SIGMA))
-    min_prom = max(AB_MIN_CONTRAST * float(np.median(base)), AB_NOISE_K * noise)
-    peaks, _ = scipy.signal.find_peaks(sig_s - base, prominence=min_prom, distance=PEAK_MIN_DISTANCE)
-    return sig_s, base, peaks
-
-def trail_peaks_without_smoothing(sig):
-    """(local baseline, peak indices) of one trail brightness vector without smoothing."""
-    base = local_baseline(sig)
-    resid = sig - base
-    noise = 1.4826 * float(np.median(np.abs(resid - np.median(resid))))
-    min_prom = max(AB_MIN_CONTRAST * float(np.median(base)), AB_NOISE_K * noise)
-    peaks, _ = scipy.signal.find_peaks(sig - base, prominence=min_prom, distance=PEAK_MIN_DISTANCE)
-    return base, peaks
+    """(signal, baseline, peak indices) of one trail brightness vector. The baseline is the trail minimum: a local
+    (running-minimum) baseline found fewer 10x10 dots on the 6.11 flat walls and made no difference on 33x33."""
+    base = float(np.min(sig))
+    peaks, _ = scipy.signal.find_peaks(sig, prominence=AB_MIN_CONTRAST * base, distance=PEAK_MIN_DISTANCE)
+    return sig, base, peaks
 
 
-def ab_peaks_on_trail_old_smoothing(setup, trail, min_frac=0.0):
+def ab_peaks_on_trail(setup, trail, min_frac=0.0):
     """Indices of the active-brightness peaks along a trail (where the SL image shows a dot) whose prominence
     is at least min_frac of the strongest one."""
     ab = saturation_correct(sample_trail_brightness(setup["sl_gray"], trail), setup["sat_level"])
     finite = np.isfinite(ab)
     if not np.any(finite):
         return np.array([], int)
-    sig_s, base, peaks = trail_peaks(np.where(finite, ab, 0.0))
+    sig, _, peaks = trail_peaks(np.where(finite, ab, 0.0))
     if len(peaks) and min_frac > 0:
-        prom = scipy.signal.peak_prominences(sig_s - base, peaks)[0]
-        peaks = peaks[prom >= min_frac * prom.max()]
-    return peaks
-
-def ab_peaks_on_trail(setup, trail, min_frac=0.0):
-    """Indices of the active-brightness peaks along a trail (where the SL image shows a dot) whose prominence
-    is at least min_frac of the strongest one, without smoothing."""
-    ab = saturation_correct(sample_trail_brightness(setup["sl_gray"], trail), setup["sat_level"])
-    finite = np.isfinite(ab)
-    if not np.any(finite):
-        return np.array([], int)
-    base, peaks = trail_peaks_without_smoothing(np.where(finite, ab, 0.0))
-    if len(peaks) and min_frac > 0:
-        prom = scipy.signal.peak_prominences(ab - base, peaks)[0]
+        prom = scipy.signal.peak_prominences(sig, peaks)[0]
         peaks = peaks[prom >= min_frac * prom.max()]
     return peaks
 
@@ -542,8 +506,8 @@ def local_bias(uv, votes, grid):
 
 def ab_trail_candidates(dotCal, cal, setup, keep_curves=False):
     """Shared front-end of Approaches 2/3: AB peaks per trail → peak selection → 2-D refinement → depth (cached per setup)."""
-    cache_key = (AB_SUBPIXEL_MODE, AB_PATCH_RADIUS, keep_curves, AB_SMOOTH_SIGMA, AB_CROSS_HALF,
-                 PEAK_MIN_DISTANCE, AB_BG_WIN, AB_MIN_CONTRAST, AB_NOISE_K, AB_MAX_SHIFT, MPI_MAX_REL, MPI_TOL_W,
+    cache_key = (AB_SUBPIXEL_MODE, AB_PATCH_RADIUS, keep_curves, AB_CROSS_HALF,
+                 PEAK_MIN_DISTANCE, AB_MIN_CONTRAST, AB_MAX_SHIFT, MPI_MAX_REL, MPI_TOL_W,
                  BIAS_NEIGHBOURS, BIAS_KERNEL_W, BIAS_PRIOR, BIAS_GATE_W, BIAS_GATE_SHORT_W, BLOB_RADIUS, TOF_MAD_WIN, TOF_MAD_MAX,
                  TOF_MAD_SELECT)
     cached = setup.get("_ab_cache", {}).get(cache_key)
@@ -552,8 +516,6 @@ def ab_trail_candidates(dotCal, cal, setup, keep_curves=False):
 
     tof_sampler = setup["tof_sampler"]
     sl_gray = setup["sl_gray"]
-
-    
 
     def refine(r, trail, sig_s, base, k0):
         """Refine peak k0 and store position, SL / iToF depth and ε in r."""
@@ -592,10 +554,10 @@ def ab_trail_candidates(dotCal, cal, setup, keep_curves=False):
         sig = np.where(finite, ab, 0.0)
         if float(sig.max()) <= 0:
             continue
-        base, peaks = trail_peaks_without_smoothing(sig)
+        sig_s, base, peaks = trail_peaks(sig)
         r["n_peaks"] = len(peaks)
         if keep_curves:
-            r.update(ab=base, ab_raw=ab, peaks=peaks)
+            r.update(ab=sig_s, ab_raw=ab, peaks=peaks)
         if len(peaks) == 0:
             continue
 
