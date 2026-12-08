@@ -27,16 +27,14 @@ ERROR_DISTRIBUTION_CSV = False  # write an error histogram CSV per approach (nee
 GT_DISTANCE = None              # [m] ground truth of the test scene
 
 EPS_THRESHOLD = 0.1             # [1/m] consistency-error gate |1/Z_ToF − 1/Z_tri|
-A1_AB_PEAK_WIN = 4              # samples: Approach 1 searches min ε only this close to AB peaks of the trail
-                                # (None: whole trail; trails without AB peaks are then searched whole)
-A1_PEAK_MIN_FRAC = 0.2          # … and only near peaks with at least this fraction of the trail's strongest prominence
 
-PEAK_MIN_DISTANCE = 3           # samples between AB peaks along a trail
-AB_SMOOTH_SIGMA = 2.0           # samples, speckle smoothing before peak finding
+
+PEAK_MIN_DISTANCE = 3           # samples between AB peaks along a trail - scipy.signal.find_peaks distance parameter
+AB_SMOOTH_SIGMA = 2.0           # samples, speckle smoothing before peak finding - not used rn
 AB_BG_WIN = 21                  # samples, local baseline window
-AB_MIN_CONTRAST = 0.01          # min peak prominence relative to the local baseline
-AB_NOISE_K = 3.0                # min peak prominence in σ of the smoothed noise
-AB_CROSS_HALF = 1               # ±px perpendicular averaging along the trail
+AB_MIN_CONTRAST = 0.1          # min peak prominence relative to the local baseline - for scipy.signal.find_peaks
+AB_NOISE_K = 3.0                # min peak prominence in σ of the smoothed noise - not used rn
+AB_CROSS_HALF = 0.5               # ±px perpendicular averaging of brightness along the trail
 
 # Peak selection (Approaches 2/3): per trail the AB peak whose residual r = 1/z_ToF − 1/z_SL is closest to
 # the local iToF bias b. b is voted by the neighbouring trails, so a scene-wide multipath / skin bias is
@@ -485,8 +483,17 @@ def trail_peaks(sig):
     peaks, _ = scipy.signal.find_peaks(sig_s - base, prominence=min_prom, distance=PEAK_MIN_DISTANCE)
     return sig_s, base, peaks
 
+def trail_peaks_without_smoothing(sig):
+    """(local baseline, peak indices) of one trail brightness vector without smoothing."""
+    base = local_baseline(sig)
+    resid = sig - base
+    noise = 1.4826 * float(np.median(np.abs(resid - np.median(resid))))
+    min_prom = max(AB_MIN_CONTRAST * float(np.median(base)), AB_NOISE_K * noise)
+    peaks, _ = scipy.signal.find_peaks(sig - base, prominence=min_prom, distance=PEAK_MIN_DISTANCE)
+    return base, peaks
 
-def ab_peaks_on_trail(setup, trail, min_frac=0.0):
+
+def ab_peaks_on_trail_old_smoothing(setup, trail, min_frac=0.0):
     """Indices of the active-brightness peaks along a trail (where the SL image shows a dot) whose prominence
     is at least min_frac of the strongest one."""
     ab = saturation_correct(sample_trail_brightness(setup["sl_gray"], trail), setup["sat_level"])
@@ -496,6 +503,19 @@ def ab_peaks_on_trail(setup, trail, min_frac=0.0):
     sig_s, base, peaks = trail_peaks(np.where(finite, ab, 0.0))
     if len(peaks) and min_frac > 0:
         prom = scipy.signal.peak_prominences(sig_s - base, peaks)[0]
+        peaks = peaks[prom >= min_frac * prom.max()]
+    return peaks
+
+def ab_peaks_on_trail(setup, trail, min_frac=0.0):
+    """Indices of the active-brightness peaks along a trail (where the SL image shows a dot) whose prominence
+    is at least min_frac of the strongest one, without smoothing."""
+    ab = saturation_correct(sample_trail_brightness(setup["sl_gray"], trail), setup["sat_level"])
+    finite = np.isfinite(ab)
+    if not np.any(finite):
+        return np.array([], int)
+    base, peaks = trail_peaks_without_smoothing(np.where(finite, ab, 0.0))
+    if len(peaks) and min_frac > 0:
+        prom = scipy.signal.peak_prominences(ab - base, peaks)[0]
         peaks = peaks[prom >= min_frac * prom.max()]
     return peaks
 
@@ -532,6 +552,8 @@ def ab_trail_candidates(dotCal, cal, setup, keep_curves=False):
 
     tof_sampler = setup["tof_sampler"]
     sl_gray = setup["sl_gray"]
+
+    
 
     def refine(r, trail, sig_s, base, k0):
         """Refine peak k0 and store position, SL / iToF depth and ε in r."""
@@ -570,10 +592,10 @@ def ab_trail_candidates(dotCal, cal, setup, keep_curves=False):
         sig = np.where(finite, ab, 0.0)
         if float(sig.max()) <= 0:
             continue
-        sig_s, base, peaks = trail_peaks(sig)
+        base, peaks = trail_peaks_without_smoothing(sig)
         r["n_peaks"] = len(peaks)
         if keep_curves:
-            r.update(ab=sig_s, ab_raw=ab, peaks=peaks)
+            r.update(ab=base, ab_raw=ab, peaks=peaks)
         if len(peaks) == 0:
             continue
 
@@ -737,11 +759,6 @@ def run_approach_1(dotCal, cal, setup, make_plots=False, limit=None, dot_sample=
         if trail is None:
             continue
         Z_tof, eps = scan_trail(trail, setup["tof_sampler"])
-        if A1_AB_PEAK_WIN is not None:
-            peaks = ab_peaks_on_trail(setup, trail, A1_PEAK_MIN_FRAC)
-            if len(peaks):
-                near = np.abs(np.arange(len(eps))[:, None] - peaks[None, :]).min(axis=1) <= A1_AB_PEAK_WIN
-                eps = np.where(near, eps, np.inf)
         k_best = int(np.argmin(eps))
         eps_best = float(eps[k_best])
         valid = np.isfinite(eps_best) and (EPS_THRESHOLD is None or eps_best <= EPS_THRESHOLD)
