@@ -114,7 +114,7 @@ def sl_dot_peaks(dotCal, setup, w_ref=None):
             continue
         sig_s, base, pk = ap.trail_peaks(np.where(np.isfinite(ab), ab, 0.0))
         if len(pk):
-            pk = pk[setup["blob_tree"].query(np.c_[tr["u"][pk], tr["v"][pk]])[0] <= ap.BLOB_RADIUS]
+            pk = pk[ap.near_blob(setup, tr["u"][pk], tr["v"][pk])]
         if not len(pk):
             continue
         if w_ref is None:

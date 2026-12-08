@@ -26,28 +26,21 @@ CONNECT_DOTS = True             # connect dots with lines in the depth compariso
 ERROR_DISTRIBUTION_CSV = False  # write an error histogram CSV per approach (needs GT_DISTANCE)
 GT_DISTANCE = None              # [m] ground truth of the test scene
 
-EPS_THRESHOLD = 0.1             # [1/m] consistency-error gate |1/Z_ToF − 1/Z_tri|
+EPS_THRESHOLD = 0.1             # [1/m] consistency-error gate |1/Z_ToF − 1/Z_tri| of Approaches 1 and 2
 
 
 PEAK_MIN_DISTANCE = 3           # samples between AB peaks along a trail - scipy.signal.find_peaks distance parameter
 AB_MIN_CONTRAST = 0.1           # min peak prominence relative to the trail's minimum brightness (scipy.signal.find_peaks)
 AB_CROSS_HALF = 0.5               # ±px perpendicular averaging of brightness along the trail
 
-# Peak selection (Approaches 2/3): per trail the AB peak whose residual r = 1/z_ToF − 1/z_SL is closest to
-# the local iToF bias b. b is voted by the neighbouring trails, so a scene-wide multipath / skin bias is
-# followed, and on a flat wall (b ≈ 0) this is the min-ε peak.
+# Peak selection (Approach 3): per trail the AB peak whose residual r = 1/z_ToF − 1/z_SL is closest to
+# the local iToF bias b. b is voted by the 16 neighbouring trails (peaks with a 2-D blob), so a scene-wide
+# multipath / skin bias is followed, and on a flat wall (b ≈ 0) this is the min-ε peak.
 MPI_MAX_REL = 0.6               # iToF may read at most this fraction longer than SL (z_ToF ≤ (1 + x)·z_SL)
 MPI_TOL_W = 0.1                 # [1/m] max residual r the other way (iToF shorter than SL: noise)
-BIAS_NEIGHBOURS = 16            # nearest trails that vote for the local bias
-BIAS_KERNEL_W = 0.05            # [1/m] width of one vote
-BIAS_PRIOR = 0.5                # [m] votes weighted by exp(−x·|b|): with equal support the smaller bias wins
 BIAS_GATE_W = 0.2               # [1/m] the selected peak may lie this far beyond the local bias (iToF longer: MPI)
 BIAS_GATE_SHORT_W = 0.1         # [1/m] … and this far the other way (iToF shorter: only noise or a wrong SL peak)
-BLOB_NOISE_K = 2.0              # DoG blob must exceed this many σ of the DoG noise
-BLOB_RADIUS = 2.5               # px, trail peak ↔ blob distance (only peaks with a blob vote)
-TOF_MAD_WIN = 5                 # px, window of the robust iToF spread
-TOF_MAD_MAX = 0.05              # m, iToF spread up to which a peak may vote
-TOF_MAD_SELECT = 0.1            # m, iToF spread up to which a peak may be selected
+TOF_MAD_SELECT = 0.1            # m, iToF spread (MAD, 5x5 px) up to which a peak may be selected
 
 SATURATION_LEVEL = None         # None: dtype max for integer images, no correction for float
 QUAD_HALF_WIN_MIN = 2           # samples, min half window of the 1-D quadratic
@@ -62,9 +55,6 @@ SIGMA_FLOOR = 1e-4                                # m, avoids zero variances
 SIGMA_U_FLOOR = 0.1                               # px, lower bound on the runtime σ_u (0.2: σ_SL ~2× too pessimistic on real data)
 SIGMA_TOF_SCALE = 4.0                             # σ_ToF table × this: the table holds the temporal spread, the
                                                   # real per-pixel ToF error on a flat wall is ~3–5× larger
-FUSION_MAX_SIGMA = 20.0         # SL and iToF further apart than this many σ are not fused
-FUSION_MPI_SIGMA = True         # inflate σ_ToF by how far the iToF lies behind the SL depth
-FUSION_MPI_NSIGMA = 3.0         # … only beyond this many combined σ
 
 overrides.apply(globals())      # GUI values for the constants above (no-op without $ITOF_OVERRIDES)
 
@@ -239,17 +229,25 @@ def common_setup(dotCal, cal, sl_path, tof_path):
     }
 
 
-def dot_blob_tree(sl_gray):
-    """KD-tree of the 2-D dot centres (DoG maxima above BLOB_NOISE_K · noise), or None."""
+def dot_blob_tree(sl_gray, noise_k=2.0):
+    """KD-tree of the 2-D dot centres (DoG maxima above noise_k · DoG noise), or None."""
     img = np.asarray(sl_gray, float)
     if img.ndim == 3:
         img = img.mean(axis=2)
     img = np.where(np.isfinite(img), img, np.nanmedian(img))
     dog = scipy.ndimage.gaussian_filter(img, 1.5) - scipy.ndimage.gaussian_filter(img, 5.0)
     noise = 1.4826 * float(np.median(np.abs(dog - np.median(dog))))
-    peaks = (dog == scipy.ndimage.maximum_filter(dog, 7)) & (dog > BLOB_NOISE_K * noise)
+    peaks = (dog == scipy.ndimage.maximum_filter(dog, 7)) & (dog > noise_k * noise)
     vy, vx = np.nonzero(peaks)
     return cKDTree(np.c_[vx, vy].astype(float)) if len(vx) else None
+
+
+def near_blob(setup, u, v, radius=2.5):
+    """True per (u, v) if a 2-D dot (DoG blob) lies within radius px; all False without blobs."""
+    u = np.atleast_1d(np.asarray(u, float))
+    if setup.get("blob_tree") is None:
+        return np.zeros(len(u), bool)
+    return setup["blob_tree"].query(np.c_[u, np.atleast_1d(np.asarray(v, float))])[0] <= radius
 
 
 def tof_depth_raster(tof_test, K, H, W):
@@ -267,10 +265,10 @@ def tof_depth_raster(tof_test, K, H, W):
     return Z
 
 
-def tof_mad_at(Z, u, v):
-    """Robust iToF spread (1.4826·MAD) in a TOF_MAD_WIN window per pixel; inf with < 3 returns."""
+def tof_mad_at(Z, u, v, win=5):
+    """Robust iToF spread (1.4826·MAD) in a win × win window per pixel; inf with < 3 returns."""
     H, W = Z.shape
-    h = TOF_MAD_WIN // 2
+    h = win // 2
     ui = np.round(np.asarray(u, float)).astype(int)
     vi = np.round(np.asarray(v, float)).astype(int)
     off = np.arange(-h, h + 1)
@@ -484,32 +482,23 @@ def ab_peaks_on_trail(setup, trail, min_frac=0.0):
     return peaks
 
 
-def sl_tof_conflict(z_sl, z_tof, gain, sigma_sl_fn, sigma_tof_fn):
-    """True if SL and iToF disagree by more than FUSION_MAX_SIGMA combined σ."""
-    if not (np.isfinite(z_sl) and z_sl > 1e-6 and np.isfinite(z_tof) and z_tof > 1e-6):
-        return False
-    return abs(z_sl - z_tof) > FUSION_MAX_SIGMA * np.hypot(sigma_sl_fn(z_sl, gain), sigma_tof_fn(z_tof))
-
-
 def ab_gated(r):
     """True if a front-end candidate is not used."""
     return not r["valid"]
 
 
-def local_bias(uv, votes, grid):
-    """Local iToF bias per trail: argmax over grid of the votes of its BIAS_NEIGHBOURS nearest trails (0 without votes)."""
-    _, nb = cKDTree(uv).query(uv, k=min(BIAS_NEIGHBOURS + 1, len(uv)))
-    support = votes[np.atleast_2d(nb.T).T].sum(axis=1) * np.exp(-BIAS_PRIOR * np.abs(grid))[None, :]
+def local_bias(uv, votes, grid, neighbours=16):
+    """Local iToF bias per trail: argmax over grid of the votes of its nearest trails (0 without votes)."""
+    _, nb = cKDTree(uv).query(uv, k=min(neighbours + 1, len(uv)))
+    support = votes[np.atleast_2d(nb.T).T].sum(axis=1)
     b = grid[np.argmax(support, axis=1)]
     return np.where(support.max(axis=1) >= 1.0, b, 0.0)
 
 
 def ab_trail_candidates(dotCal, cal, setup, keep_curves=False):
-    """Shared front-end of Approaches 2/3: AB peaks per trail → peak selection → 2-D refinement → depth (cached per setup)."""
-    cache_key = (AB_SUBPIXEL_MODE, AB_PATCH_RADIUS, keep_curves, AB_CROSS_HALF,
-                 PEAK_MIN_DISTANCE, AB_MIN_CONTRAST, AB_MAX_SHIFT, MPI_MAX_REL, MPI_TOL_W,
-                 BIAS_NEIGHBOURS, BIAS_KERNEL_W, BIAS_PRIOR, BIAS_GATE_W, BIAS_GATE_SHORT_W, BLOB_RADIUS, TOF_MAD_WIN, TOF_MAD_MAX,
-                 TOF_MAD_SELECT)
+    """Front-end of Approach 3: AB peaks per trail → peak selection → 2-D refinement → depth (cached per setup)."""
+    cache_key = (AB_SUBPIXEL_MODE, AB_PATCH_RADIUS, keep_curves, AB_CROSS_HALF, PEAK_MIN_DISTANCE, AB_MIN_CONTRAST,
+                 AB_MAX_SHIFT, MPI_MAX_REL, MPI_TOL_W, BIAS_GATE_W, BIAS_GATE_SHORT_W, TOF_MAD_SELECT)
     cached = setup.get("_ab_cache", {}).get(cache_key)
     if cached is not None:
         return [dict(r) for r in cached]
@@ -579,18 +568,16 @@ def ab_trail_candidates(dotCal, cal, setup, keep_curves=False):
             r["reject"] = "tof"
             continue
         cands[-1] = (r_pk[sel], peaks[sel], trail, sig_s, base)
-        blob = np.zeros(len(peaks), bool)
-        if setup.get("blob_tree") is not None:
-            blob = setup["blob_tree"].query(np.c_[trail["u"][peaks], trail["v"][peaks]])[0] <= BLOB_RADIUS
-        votes[-1] = r_pk[adm & blob & (mad < TOF_MAD_MAX)]
+        votes[-1] = r_pk[adm & near_blob(setup, trail["u"][peaks], trail["v"][peaks])]
 
     if results:
         lo = min([float(v.min()) for v in votes if len(v)], default=0.0)
-        grid = np.arange(np.floor(lo / 0.01) * 0.01 - 3 * BIAS_KERNEL_W, MPI_TOL_W + 1e-9, 0.01)
+        kernel_w = 0.05  # [1/m] width of one vote
+        grid = np.arange(np.floor(lo / 0.01) * 0.01 - 3 * kernel_w, MPI_TOL_W + 1e-9, 0.01)
         V = np.zeros((len(results), len(grid)))
         for n, v in enumerate(votes):
             if len(v):  # one vote per trail and bias value
-                V[n] = np.exp(-0.5 * ((grid[None, :] - v[:, None]) / BIAS_KERNEL_W) ** 2).max(axis=0)
+                V[n] = np.exp(-0.5 * ((grid[None, :] - v[:, None]) / kernel_w) ** 2).max(axis=0)
         uv = np.array([(np.mean(t["u"]), np.mean(t["v"])) for t in setup["trails"] if t is not None])
         bias = local_bias(uv, V, grid)
         for r, c, b in zip(results, cands, bias):
@@ -765,90 +752,132 @@ def run_approach_1(dotCal, cal, setup, make_plots=False, limit=None, dot_sample=
 
 
 def _likelihood_fig(ex):
-    """SL, iToF and joint Gaussian likelihood of one fused dot."""
-    zs, zt, zf = ex["z_sl"], ex["z_tof"], ex["z_fus"]
-    ss, st, sf = ex["sigma_sl"], ex["sigma_tof"], ex["sigma_fus"]
-    Zp = np.linspace(min(zs - 4 * ss, zt - 4 * st), max(zs + 4 * ss, zt + 4 * st), 800)
-    p_sl = np.exp(-0.5 * ((Zp - zs) / ss) ** 2) / (ss * np.sqrt(2 * np.pi))
-    p_tof = np.exp(-0.5 * ((Zp - zt) / st) ** 2) / (st * np.sqrt(2 * np.pi))
-    p_joint = p_sl * p_tof
-    p_joint = p_joint / np.max(p_joint) * max(np.max(p_sl), np.max(p_tof))
-
+    """SL, iToF (7x7 mixture, Agresti eq. 17) and joint likelihood of one fused dot."""
+    Z, p_tof, p_sl = ex["lik"]
+    p_joint = p_tof * p_sl
+    scale = lambda p: p / np.max(p) if np.max(p) > 0 else p
     fig = plt.figure(figsize=(9, 5))
-    plt.plot(Zp, p_sl, color="C0", linewidth=2, label=f"SL: N({zs:.3f}, σ={ss * 1e3:.1f} mm)")
-    plt.plot(Zp, p_tof, color="C1", linewidth=2, label=f"iToF: N({zt:.3f}, σ={st * 1e3:.1f} mm)")
-    plt.plot(Zp, p_joint, color="C2", linewidth=3, label=f"Joint (scaled): max at {zf:.3f} m, σ={sf * 1e3:.1f} mm")
-    plt.axvline(zs, color="C0", linestyle="--", alpha=0.5)
-    plt.axvline(zt, color="C1", linestyle="--", alpha=0.5)
-    plt.axvline(zf, color="red", linewidth=1.5)
-    plt.title(f"Approach 2 – likelihoods for dot i={ex['i']}")
+    plt.plot(Z, scale(p_sl), color="C0", linewidth=2,
+             label=f"SL: N({ex['z_sl']:.3f}, σ={ex['sigma_sl'] * 1e3:.1f} mm)")
+    plt.plot(Z, scale(p_tof), color="C1", linewidth=2, label="iToF: 7×7 mixture (eq. 17)")
+    plt.plot(Z, scale(p_joint), color="C2", linewidth=3, label=f"joint: max at {ex['z_fus']:.3f} m")
+    plt.axvline(ex["z_sl"], color="C0", linestyle="--", alpha=0.5)
+    plt.axvline(ex["z_tof"], color="C1", linestyle="--", alpha=0.5)
+    plt.axvline(ex["z_fus"], color="red", linewidth=1.5)
+    plt.title(f"Approach 2 – likelihoods for dot i={ex['i']} (each curve scaled to max 1)")
     plt.xlabel("Depth z [m]")
-    plt.ylabel(r"$\rho(d)$ [m$^{-1}$]")
+    plt.ylabel("likelihood (scaled)")
     plt.legend(bbox_to_anchor=(1.02, 1), loc="upper left", borderaxespad=0)
     plt.grid(alpha=0.3)
     plt.tight_layout()
     return fig
 
 
+def agresti_fusion(z_sl, sigma_sl, d_patch, s_patch):
+    """(Z, P(ToF|Z), P(SL|Z)) of Agresti eq. 16/17, or None without iToF data.
+
+    P(ToF|Z) = Σ_7x7 exp(−|o|²/2σ_s²)/σ_i · exp(−(d_i − Z)²/2σ_i²) with the paper's σ_s = 1.167 px, w_h = 3.
+    The SL is one value per dot, so P(SL|Z) is one Gaussian. Z candidates: ±3σ around both (paper §5).
+    """
+    w_h, sigma_s = 3, 1.167
+    o = np.arange(-w_h, w_h + 1)
+    w_sp = np.exp(-(o[:, None] ** 2 + o[None, :] ** 2) / (2.0 * sigma_s ** 2))
+    ok = np.isfinite(d_patch) & np.isfinite(s_patch)
+    if not ok.any():
+        return None
+    d, s, w = d_patch[ok], s_patch[ok], w_sp[ok]
+    Z = np.linspace(min(z_sl - 3 * sigma_sl, float(np.min(d - 3 * s))),
+                    max(z_sl + 3 * sigma_sl, float(np.max(d + 3 * s))), 600)
+    p_tof = np.sum((w / s)[None, :] * np.exp(-0.5 * ((d[None, :] - Z[:, None]) / s[None, :]) ** 2), axis=1)
+    p_sl = np.exp(-0.5 * ((Z - z_sl) / sigma_sl) ** 2) / sigma_sl
+    return Z, p_tof, p_sl
+
+
 def run_approach_2(dotCal, cal, setup, make_plots=False, limit=None):
-    """Approach 2: AB-peak front-end, then precision-weighted fusion of one Gaussian per modality (Agresti eq. 16/17)."""
+    """Approach 2 after Agresti & Zanuttigh (ECCVW 2018): per trail the AB peak closest to the iToF (implicit
+    unwrapping, eq. 13), 2-D refinement, ε gate (EPS_THRESHOLD), ML fusion eq. 16/17."""
     _, sigma_sl_fn, sigma_tof_fn = sigma_models(cal)
-    cands = ab_trail_candidates(dotCal, cal, setup, keep_curves=make_plots)
-
-    for r in cands:
-        r.update(z_fus=np.nan, sigma_sl=np.nan, sigma_tof=np.nan, sigma_fus=np.nan, conflict=False)
-        if ab_gated(r):
+    Zmap = setup["tof_z"]
+    H, W = Zmap.shape
+    sig_tof_map = np.vectorize(lambda z: sigma_tof_fn(z) if np.isfinite(z) else np.nan, otypes=[float])
+    cands = []
+    for i, trail in enumerate(setup["trails"]):
+        if trail is None:
             continue
-        zs = r["z_sl"] if np.isfinite(r["z_sl"]) and r["z_sl"] > 1e-6 else np.nan
-        zt = r["z_tof"] if np.isfinite(r["z_tof"]) and r["z_tof"] > 1e-6 else np.nan
-        if np.isfinite(zs):
-            r["sigma_sl"] = sigma_sl_fn(zs, r.get("gain"))
-        if np.isfinite(zt):
-            r["sigma_tof"] = sigma_tof_fn(zt)
+        r = dict(i=i, valid=False, k_best=-1, k_sub=np.nan, u_sub=np.nan, v_sub=np.nan, z_sl=np.nan, z_tof=np.nan,
+                 z_fus=np.nan, eps_best=np.inf, sigma_sl=np.nan, sigma_tof=np.nan, gain=trail_gain(trail),
+                 n_peaks=0, reject=None)
+        cands.append(r)
+        ab = saturation_correct(sample_trail_brightness(setup["sl_gray"], trail), setup["sat_level"])
+        finite = np.isfinite(ab)
+        if not np.any(finite) or float(np.max(np.where(finite, ab, 0.0))) <= 0:
+            r["reject"] = "no AB"
+            continue
+        sig, base, peaks = trail_peaks(np.where(finite, ab, 0.0))
+        r["n_peaks"] = len(peaks)
+        if not len(peaks):
+            r["reject"] = "no AB"
+            continue
+        # eq. 13: the iToF unwraps the SL ambiguity → peak closest in 1/z
+        z_pk = np.array([tof_z_at(setup["tof_sampler"], trail["u"][p], trail["v"][p]) for p in peaks])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            eps_pk = np.abs(np.where(z_pk > 1e-6, 1.0 / z_pk, np.nan) - trail["w"][peaks])
+        if not np.any(np.isfinite(eps_pk)):
+            r["reject"] = "no iToF"
+            continue
+        k0 = int(peaks[int(np.nanargmin(eps_pk))])
+        k_sub, _ = refine_on_trail(dotCal, setup["sl_gray"], trail, quad_subpixel(sig, k0, baseline=base), k_anchor=k0)
+        ks = np.arange(len(trail["u"]), dtype=float)
+        u, v, w = (float(np.interp(k_sub, ks, trail[c])) for c in ("u", "v", "w"))
+        z_sl = 1.0 / w if w > 1e-9 else np.nan
+        z_tof = tof_z_at(setup["tof_sampler"], u, v)
+        r.update(k_best=k0, k_sub=float(k_sub), u_sub=u, v_sub=v, z_sl=z_sl, z_tof=z_tof)
+        if not (np.isfinite(z_sl) and np.isfinite(z_tof) and z_tof > 1e-6):
+            r["reject"] = "no iToF"
+            continue
+        r["eps_best"] = abs(1.0 / z_tof - 1.0 / z_sl)
+        if EPS_THRESHOLD is not None and r["eps_best"] > EPS_THRESHOLD:
+            r["reject"] = "eps"
+            continue
+        # eq. 16/17
+        uc, vc = int(round(u)), int(round(v))
+        if not (3 <= uc < W - 3 and 3 <= vc < H - 3):
+            r["reject"] = "border"
+            continue
+        d_patch = Zmap[vc - 3:vc + 4, uc - 3:uc + 4]
+        r["sigma_sl"] = sigma_sl_fn(z_sl, r["gain"])
+        r["sigma_tof"] = sigma_tof_fn(z_tof)
+        lik = agresti_fusion(z_sl, r["sigma_sl"], d_patch, sig_tof_map(d_patch))
+        if lik is None:
+            r["reject"] = "no iToF"
+            continue
+        Z, p_tof, p_sl = lik
+        r["z_fus"] = float(Z[int(np.argmax(np.log(p_tof + 1e-300) + np.log(p_sl + 1e-300)))])
+        r["valid"] = True
+        if make_plots:
+            r["lik"] = lik
 
-        if np.isfinite(zs) and np.isfinite(zt):
-            if FUSION_MPI_SIGMA and zt - zs > FUSION_MPI_NSIGMA * np.hypot(r["sigma_sl"], r["sigma_tof"]):
-                r["sigma_tof"] = float(np.hypot(r["sigma_tof"], zt - zs))
-            ss, st = r["sigma_sl"], r["sigma_tof"]
-            tof_fn = (lambda z: st) if FUSION_MPI_SIGMA else sigma_tof_fn
-            if sl_tof_conflict(zs, zt, r.get("gain"), sigma_sl_fn, tof_fn):
-                r["conflict"] = True
-                continue
-            prec = 1.0 / ss ** 2 + 1.0 / st ** 2
-            r["z_fus"] = (zs / ss ** 2 + zt / st ** 2) / prec
-            r["sigma_fus"] = float(np.sqrt(1.0 / prec))
-        elif np.isfinite(zs):
-            r["z_fus"], r["sigma_fus"] = zs, r["sigma_sl"]
-        elif np.isfinite(zt):
-            r["z_fus"], r["sigma_fus"] = zt, r["sigma_tof"]
-
-    gated = [ab_gated(r) for r in cands]
-    z_sl = np.array([np.nan if g else r["z_sl"] for r, g in zip(cands, gated)])
-    z_tof = np.array([np.nan if g else r["z_tof"] for r, g in zip(cands, gated)])
+    z_sl = np.array([r["z_sl"] if r["valid"] else np.nan for r in cands])
+    z_tof = np.array([r["z_tof"] if r["valid"] else np.nan for r in cands])
     z_fus = np.array([r["z_fus"] for r in cands])
-
-    print(f"Approach 2: {len(cands)} trails, {int(np.sum(np.isfinite(z_fus)))} fused depths "
-          f"({sum(r['conflict'] for r in cands)} SL/iToF conflicts > {FUSION_MAX_SIGMA:g}σ not fused)")
+    rej = Counter(r["reject"] for r in cands if r["reject"])
+    print(f"Approach 2 (Agresti): {len(cands)} trails, {int(np.sum(np.isfinite(z_fus)))} fused depths "
+          f"(invalid: {', '.join(f'{n} {k}' for k, n in rej.most_common()) or 'none'}; ε gate {EPS_THRESHOLD} 1/m)")
     print(f"  {_std_note(z_sl, 'SL (triangulated)')}")
     print(f"  {_std_note(z_tof, 'iToF')}")
-    print(f"  {_std_note(z_fus, 'Joint likelihood')}")
-    for key, lbl in (("sigma_sl", "σ_SL"), ("sigma_tof", "σ_ToF"), ("sigma_fus", "σ_joint")):
-        vals = np.array([r[key] for r in cands], float)
-        vals = vals[np.isfinite(vals)]
-        if vals.size:
-            print(f"  mean predicted {lbl}: {np.mean(vals) * 1e3:.2f} mm")
+    print(f"  {_std_note(z_fus, 'Fused (eq. 16/17)')}")
 
     figures = {}
     if make_plots:
         dot_idx = [r["i"] for r in cands]
         figures["approach2_depth_comparison"] = _depth_comparison_fig(
             dot_idx, [("iToF", z_tof), ("SL (triangulation)", z_sl), ("ML fused", z_fus)],
-            "Approach 2 – Gaussian ML fusion: iToF vs SL vs fused", limit=limit)
+            "Approach 2 – Agresti ML fusion: iToF vs SL vs fused", limit=limit)
         figures["approach2_depth_overlay"] = _depth_overlay_fig(
             setup["sl_gray"], [r["u_sub"] for r in cands], [r["v_sub"] for r in cands], z_fus, dot_idx,
-            "Fused depth [m]", "Approach 2 – Gaussian ML fusion: depth overlay",
-            std_note="\n".join([_std_note(z_sl, "SL"), _std_note(z_tof, "iToF"), _std_note(z_fus, "Joint")]))
-        both = [r for r in cands if all(np.isfinite(r[k]) for k in ("z_sl", "z_tof", "z_fus", "sigma_sl", "sigma_tof"))]
+            "Fused depth [m]", "Approach 2 – Agresti ML fusion: depth overlay",
+            std_note="\n".join([_std_note(z_sl, "SL"), _std_note(z_tof, "iToF"), _std_note(z_fus, "Fused")]))
+        both = [r for r in cands if r["valid"]]
         if both:
             figures["approach2_likelihood_example"] = _likelihood_fig(both[len(both) // 2])
 
