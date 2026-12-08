@@ -452,7 +452,7 @@ def sample_trail_brightness(sl_gray, trail, cross_half=AB_CROSS_HALF):
     pu, pv = -dv / norm, du / norm
     acc = np.zeros(len(u))
     cnt = np.zeros(len(u))
-    for o in range(-cross_half, cross_half + 1):
+    for o in np.arange(-cross_half, cross_half + 1):
         s = DotCalibration.sample_image_bilinear(sl_gray, u + o * pu, v + o * pv)
         good = np.isfinite(s)
         acc[good] += s[good]
